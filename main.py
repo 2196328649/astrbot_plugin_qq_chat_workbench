@@ -15,18 +15,18 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 from astrbot.core.pipeline.scheduler import PipelineScheduler
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-from loguru import logger as loguru_logger
 from PIL import Image
 from quart import websocket
 
 from .guidance import GuidanceMixin, ToolLoopAgentRunner, observed_api
+from .log_capture import LogCapture
 from .media import MediaMixin
 from .ordered_worker import OrderedWorker
 from .store import Store, segments, trace_context
 
 NAME = "astrbot_plugin_qq_chat_workbench"
 LEGACY_NAME = "astrbot_plugin_super_admin"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 # Console display preferences and their allowed values; the first is the default.
 # The page runs in a sandboxed iframe without browser storage, so they live in
 # console.db and are shared by every administrator.
@@ -335,9 +335,7 @@ class QQChatWorkbench(GuidanceMixin, MediaMixin, Star):
         self.active = True
         self.initialize_guidance()
         self.loop = asyncio.get_running_loop()
-        self.sink_id = loguru_logger.add(
-            self.capture_log, level="DEBUG", enqueue=False, catch=True
-        )
+        self.log_capture = LogCapture(self.capture_log)
         self.original_execute = PipelineScheduler.execute
         original = self.original_execute
 
@@ -518,22 +516,26 @@ class QQChatWorkbench(GuidanceMixin, MediaMixin, Star):
         except Exception:  # noqa: BLE001 - Recording must never break the observed task.
             self.dropped += 1
 
-    def capture_log(self, message):
-        record = message.record
-        # AstrBot forwards standard logging records through its own handler, so
-        # name/line point at that forwarder; the caller is kept in extra.
-        extra = record["extra"]
-        if extra.get("source_line") is not None:
-            source = f"{extra.get('source_file')}:{extra['source_line']}"
-        else:
-            source = f"{record['name']}:{record['line']}"
-        if extra.get("plugin_name"):
-            source = f"[{extra['plugin_name']}] {source}"
+    def capture_log(self, record):
+        if not self.active:
+            return
+        location = Path(record.pathname)
+        source_file = getattr(record, "source_file", None) or (
+            f"{location.parent.name}.{location.stem}"
+            if record.pathname
+            else record.name
+        )
+        source = f"{source_file}:{getattr(record, 'source_line', record.lineno)}"
+        plugin_name = getattr(record, "plugin_name", None)
+        if not plugin_name and record.name.startswith("astrbot.plugin."):
+            plugin_name = record.name.removeprefix("astrbot.plugin.")
+        if plugin_name:
+            source = f"[{plugin_name}] {source}"
         args = (
             trace_context.get(),
-            record["level"].name,
+            record.levelname,
             source,
-            str(message)[:24000],
+            self.log_capture.format(record)[:24000],
         )
         self.loop.call_soon_threadsafe(self.safe_log, *args)
 
@@ -1633,8 +1635,8 @@ class QQChatWorkbench(GuidanceMixin, MediaMixin, Star):
         # nor restore the raw sender under a stopped task.
         stragglers = await self.settle_owners()
         await self.close_media()
-        if hasattr(self, "sink_id"):
-            loguru_logger.remove(self.sink_id)
+        if hasattr(self, "log_capture"):
+            self.log_capture.close()
         # A straggler that ignored cancellation keeps the guards installed. They
         # pass every other call through and keep that trace blocked.
         # Background tool, handoff or image tasks keep their job's trace after

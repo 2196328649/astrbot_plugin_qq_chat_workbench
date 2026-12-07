@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import test_console as console_tests
 from astrbot_plugin_qq_chat_workbench.store import Store, trace_context
-from loguru import logger as loguru_logger
 
 
 async def until(predicate, timeout=3):
@@ -96,13 +95,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         await p.initialize()
 
-        def remove_sink():
-            try:
-                loguru_logger.remove(p.sink_id)
-            except ValueError:
-                pass
-
-        self.addCleanup(remove_sink)
+        self.addCleanup(p.log_capture.close)
         return PipelineScheduler, original
 
     async def test_reload_keeps_ordinary_replies_and_stops_only_reviewed_work(self):

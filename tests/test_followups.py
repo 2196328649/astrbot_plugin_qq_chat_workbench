@@ -11,8 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import test_console as console_tests
+from astrbot.api import logger
+from astrbot_plugin_qq_chat_workbench.log_capture import LogCapture
 from astrbot_plugin_qq_chat_workbench.store import trace_context
-from loguru import logger as loguru_logger
 
 
 async def until(predicate, timeout=3):
@@ -76,23 +77,21 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw.await_count, 1)
 
     async def capture(self, emit):
-        """Pass one log call through the plugin's own loguru sink."""
+        """Pass one framework log call through the plugin's capture handler."""
         p = self.plugin
         p.loop = asyncio.get_running_loop()
         marker = uuid.uuid4().hex
-        sink = loguru_logger.add(p.capture_log, level="DEBUG", catch=False)
+        p.log_capture = LogCapture(p.capture_log)
         try:
             line = emit(marker)
         finally:
-            loguru_logger.remove(sink)
+            p.log_capture.close()
         await asyncio.sleep(0)
         rows = [row for row in p.queue if marker in row[3]]
         self.assertEqual(len(rows), 1)
         return rows[0][2], line
 
     async def test_forwarded_logs_keep_the_caller_location(self):
-        from astrbot.core import logger
-
         def emit(marker):
             line = sys._getframe().f_lineno + 1
             logger.warning("followup %s", marker)
@@ -102,9 +101,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source, f"tests.test_followups:{line}")
 
     async def test_plugin_logs_name_the_plugin(self):
-        from astrbot.core.log import PLUGIN_LOGGER_PREFIX, LogManager
-
-        plugin_logger = LogManager.GetLogger(PLUGIN_LOGGER_PREFIX + "followup_probe")
+        plugin_logger = logger.getChild("plugin.followup_probe")
 
         def emit(marker):
             line = sys._getframe().f_lineno + 1
@@ -115,24 +112,15 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source, f"[followup_probe] tests.test_followups:{line}")
 
     async def test_records_without_caller_fields_keep_their_own_location(self):
-        # A direct loguru call has no forwarded caller; AstrBot's console sink
-        # cannot format it either, so feed the plugin sink a bare record.
-        from typing import ClassVar
-
-        class Message:
-            record: ClassVar[dict] = {
-                "level": SimpleNamespace(name="WARNING"),
-                "name": "some_plugin.worker",
-                "line": 42,
-                "extra": {},
-            }
-
-            def __str__(self):
-                return "bare record"
+        from logging import LogRecord
 
         p = self.plugin
         p.loop = asyncio.get_running_loop()
-        p.capture_log(Message())
+        p.log_capture = LogCapture(p.capture_log)
+        self.addCleanup(p.log_capture.close)
+        p.capture_log(
+            LogRecord("some_plugin.worker", 30, "", 42, "bare record", (), None)
+        )
         await asyncio.sleep(0)
         self.assertEqual(p.queue[-1][1:3], ("WARNING", "some_plugin.worker:42"))
 
